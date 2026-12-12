@@ -47,6 +47,8 @@
     #define AX_RX_CTL_AP        0x0020
     #define AX_RX_CTL_AB        0x0008
     #define AX_RX_CTL_AMALL     0x0002
+    #define AX_RX_CTL_DEFAULT   (AX_RX_CTL_DROPCRCERR | AX_RX_CTL_IPE | AX_RX_CTL_START | \
+                                 AX_RX_CTL_AP | AX_RX_CTL_AMALL | AX_RX_CTL_AB)
 
 #define AX_NODE_ID              0x10
 
@@ -82,6 +84,12 @@
 
 #define MII_ADVERTISE           0x04
 #define MII_CTRL1000            0x09
+#define MII_MMD_CTRL            0x0d
+#define MII_MMD_DATA            0x0e
+#define MII_PHYADDR             0x19
+#define GMII_PHY_PAGE_SELECT    0x1f
+    #define GMII_PHY_PGSEL_PAGE0 0x0000
+    #define GMII_PHY_PGSEL_PAGE3 0x0003
 
 #define GMII_PHY_PHYSR          0x11
     #define GMII_PHY_PHYSR_SMASK 0xc000
@@ -97,6 +105,8 @@
 
 #define USB_RX_BUF_SIZE         65536
 #define BPF_BUF_SIZE            262144
+#define RX_MAX_CONSECUTIVE_RECOVERIES 5
+#define TX_MAX_CONSECUTIVE_RECOVERIES 5
 
 static volatile sig_atomic_t g_running = 1;
 static int g_wakeup_fd[2] = {-1, -1};
@@ -104,8 +114,10 @@ static atomic_bool g_session_active;
 static atomic_bool g_link_ready;
 static IOUSBDeviceInterface182 **g_dev;
 static IOUSBInterfaceInterface550 **g_intf;
+static pthread_mutex_t g_ctrl_mutex = PTHREAD_MUTEX_INITIALIZER;
 static UInt8 g_bulk_in, g_bulk_out;
 static UInt16 g_max_packet;
+static atomic_uint_fast32_t g_rx_urb_size = 20480;
 static int g_bpf_fd = -1;
 static u_int g_bpf_buf_size;
 static atomic_uint_fast64_t g_rx_packets, g_rx_bytes, g_tx_packets, g_tx_bytes;
@@ -195,7 +207,9 @@ static int ax_read_cmd(uint8_t cmd, uint16_t value, uint16_t index, uint16_t len
     req.pData = data;
     req.noDataTimeout = 500;
     req.completionTimeout = 1000;
+    pthread_mutex_lock(&g_ctrl_mutex);
     IOReturn kr = (*g_dev)->DeviceRequestTO(g_dev, &req);
+    pthread_mutex_unlock(&g_ctrl_mutex);
     if (kr != kIOReturnSuccess || req.wLenDone != len) {
         fprintf(stderr, "[-] USB read cmd=0x%02x reg=0x%04x: 0x%08x (%u/%u bytes)\n",
                 cmd, value, kr, req.wLenDone, len);
@@ -214,7 +228,9 @@ static int ax_write_cmd(uint8_t cmd, uint16_t value, uint16_t index, uint16_t le
     req.pData = (void *)data;
     req.noDataTimeout = 500;
     req.completionTimeout = 1000;
+    pthread_mutex_lock(&g_ctrl_mutex);
     IOReturn kr = (*g_dev)->DeviceRequestTO(g_dev, &req);
+    pthread_mutex_unlock(&g_ctrl_mutex);
     if (kr != kIOReturnSuccess || req.wLenDone != len) {
         fprintf(stderr, "[-] USB write cmd=0x%02x reg=0x%04x: 0x%08x (%u/%u bytes)\n",
                 cmd, value, kr, req.wLenDone, len);
@@ -268,16 +284,16 @@ static uint32_t read_le32(const uint8_t *data) {
 
 static int forward_rx_packets(const uint8_t *data, size_t length) {
     if (length == 0) return 0;
-    if (length < 4) return -1;
+    if (length < 4) { errno = EPROTO; return -1; }
     uint32_t trailer = read_le32(data + length - 4);
     size_t count = trailer & 0xffff, headers = trailer >> 16, offset = 0;
-    if (!count || headers + count * 4 > length - 4) return -1;
+    if (!count || headers + count * 4 > length - 4) { errno = EPROTO; return -1; }
     for (size_t i = 0; i < count; i++) {
         uint32_t meta = read_le32(data + headers + i * 4);
         size_t packet_length = (meta >> 16) & 0x1fff;
         if (!packet_length) continue; // Alignment-only descriptor.
         size_t padded = (packet_length + 7) & ~(size_t)7;
-        if (offset + padded > headers) return -1;
+        if (offset + padded > headers) { errno = EPROTO; return -1; }
         if ((meta & 0xa0000000) || packet_length < 16 || packet_length > MAX_FRAME_SIZE + 2) {
             g_rx_errors++;
         } else {
@@ -332,6 +348,44 @@ static int next_bpf_frame(const uint8_t *data, size_t length, const uint8_t **fr
     return 0;
 }
 
+static bool is_recoverable_rx_error(IOReturn kr) {
+    return kr == kIOReturnNotResponding ||
+           kr == kIOUSBPipeStalled ||
+           kr == kIOReturnOverrun ||
+           kr == kIOReturnUnderrun ||
+           kr == kIOUSBTransactionReturned;
+}
+
+static int ax_flush_rx_tx_fifo(void) {
+    // Match Linux ax88179_link_reset(): toggle AX_RX_CTL until TX FIFO full bit clears.
+    for (int attempt = 0; attempt < 20; attempt++) {
+        if (ax_write_word(AX_ACCESS_MAC, AX_RX_CTL, 2, 0) != 0 ||
+            ax_write_word(AX_ACCESS_MAC, AX_RX_CTL, 2, AX_RX_CTL_DEFAULT) != 0) return -1;
+        uint32_t raw = 0;
+        if (ax_read_cmd(0x81, 0x8c, 0, 4, &raw) != 0) return -1;
+        if (!(OSSwapLittleToHostInt32(raw) & 0x40000000U)) return 0;
+        usleep(5000);
+    }
+    return 0;
+}
+
+static int recover_rx_pipe(IOReturn *clear_out) {
+    // Flush the AX88179 MAC RX FIFO around ClearPipeStallBothEnds and ensure the
+    // TX FIFO full bit (0x81:0x8c bit 30) is cleared so Bulk OUT does not wedge.
+    if (ax_write_word(AX_ACCESS_MAC, AX_RX_CTL, 2, 0) != 0) return -1;
+    IOReturn clear_kr = (*g_intf)->ClearPipeStallBothEnds(g_intf, g_bulk_in);
+    if (clear_out) *clear_out = clear_kr;
+    if (clear_kr != kIOReturnSuccess) return -1;
+    return ax_flush_rx_tx_fifo();
+}
+
+static int recover_tx_pipe(IOReturn *clear_out) {
+    IOReturn clear_kr = (*g_intf)->ClearPipeStallBothEnds(g_intf, g_bulk_out);
+    if (clear_out) *clear_out = clear_kr;
+    if (clear_kr != kIOReturnSuccess) return -1;
+    return ax_flush_rx_tx_fifo();
+}
+
 static void *rx_worker_thread(void *arg) {
     (void)arg;
     uint8_t *buffer = malloc(USB_RX_BUF_SIZE);
@@ -340,20 +394,61 @@ static void *rx_worker_thread(void *arg) {
         g_session_active = false;
         return NULL;
     }
+    unsigned consecutive_errors = 0;
     while (g_session_active) {
         if (!g_link_ready) { usleep(50000); continue; }
-        UInt32 length = USB_RX_BUF_SIZE;
-        IOReturn kr = (*g_intf)->ReadPipeTO(g_intf, g_bulk_in, buffer, &length, 100, 500);
+        UInt32 urb_size = (UInt32)g_rx_urb_size;
+        if (!urb_size || urb_size > USB_RX_BUF_SIZE) urb_size = USB_RX_BUF_SIZE;
+        UInt32 length = urb_size;
+        IOReturn kr = (*g_intf)->ReadPipeTO(g_intf, g_bulk_in, buffer, &length, 2000, 5000);
+        if (!g_session_active) break;
         if (kr == kIOReturnTimeout || kr == kIOUSBTransactionTimeout) continue;
         if (!g_link_ready) continue;
-        if (kr != kIOReturnSuccess || forward_rx_packets(buffer, length) != 0) {
-            fprintf(stderr, "[-] RX failed: USB=0x%08x length=%u; restarting session\n", kr, length);
+        if (kr == kIOReturnSuccess) {
+            errno = 0;
+            if (forward_rx_packets(buffer, length) == 0) {
+                consecutive_errors = 0;
+                continue;
+            }
             g_rx_errors++;
+            if (errno == EPROTO && consecutive_errors < RX_MAX_CONSECUTIVE_RECOVERIES) {
+                consecutive_errors++;
+                IOReturn clear_kr = kIOReturnSuccess;
+                if (recover_rx_pipe(&clear_kr) == 0) {
+                    fprintf(stderr, "[!] RX malformed transfer length=%u; flushed RX FIFO (%u/%u)\n",
+                            length, consecutive_errors, RX_MAX_CONSECUTIVE_RECOVERIES);
+                    continue;
+                }
+            }
+            fprintf(stderr, "[-] RX frame parse/inject failed: length=%u; restarting session\n", length);
             g_session_active = false;
+            continue;
         }
+        g_rx_errors++;
+        if (is_recoverable_rx_error(kr) && consecutive_errors < RX_MAX_CONSECUTIVE_RECOVERIES) {
+            consecutive_errors++;
+            IOReturn clear_kr = kIOReturnSuccess;
+            if (recover_rx_pipe(&clear_kr) == 0) {
+                fprintf(stderr, "[!] RX transient USB=0x%08x; flushed RX FIFO (%u/%u)\n",
+                        kr, consecutive_errors, RX_MAX_CONSECUTIVE_RECOVERIES);
+                continue;
+            }
+            fprintf(stderr, "[-] RX failed: USB=0x%08x clear=0x%08x; restarting session\n", kr, clear_kr);
+        } else {
+            fprintf(stderr, "[-] RX failed: USB=0x%08x length=%u; restarting session\n", kr, length);
+        }
+        g_session_active = false;
     }
     free(buffer);
     return NULL;
+}
+
+static bool is_recoverable_tx_error(IOReturn kr) {
+    return kr == kIOUSBTransactionTimeout ||
+           kr == kIOReturnTimeout ||
+           kr == kIOReturnNotResponding ||
+           kr == kIOUSBPipeStalled ||
+           kr == kIOUSBTransactionReturned;
 }
 
 static void *tx_worker_thread(void *arg) {
@@ -365,6 +460,7 @@ static void *tx_worker_thread(void *arg) {
         g_session_active = false;
         return NULL;
     }
+    unsigned consecutive_errors = 0;
     while (g_session_active) {
         struct pollfd pfd = { .fd = g_bpf_fd, .events = POLLIN };
         int ready = poll(&pfd, 1, 100);
@@ -386,13 +482,25 @@ static void *tx_worker_thread(void *arg) {
             if (!g_link_ready) continue;
             size_t total = build_tx_frame(output, frame, frame_length, g_max_packet);
             if (!total) { g_tx_errors++; continue; }
-            IOReturn kr = (*g_intf)->WritePipeTO(g_intf, g_bulk_out, output, (UInt32)total, 100, 500);
+            IOReturn kr = (*g_intf)->WritePipeTO(g_intf, g_bulk_out, output, (UInt32)total, 1000, 2000);
             if (kr == kIOReturnSuccess) {
+                consecutive_errors = 0;
                 g_tx_packets++;
                 g_tx_bytes += frame_length < 60 ? 60 : frame_length;
             } else if (g_session_active && g_link_ready) {
-                fprintf(stderr, "[-] USB TX failed: 0x%08x; restarting session\n", kr);
                 g_tx_errors++;
+                if (is_recoverable_tx_error(kr) && consecutive_errors < TX_MAX_CONSECUTIVE_RECOVERIES) {
+                    consecutive_errors++;
+                    IOReturn clear_kr = kIOReturnSuccess;
+                    if (recover_tx_pipe(&clear_kr) == 0) {
+                        fprintf(stderr, "[!] TX transient USB=0x%08x; flushed TX/RX FIFO (%u/%u)\n",
+                                kr, consecutive_errors, TX_MAX_CONSECUTIVE_RECOVERIES);
+                        continue;
+                    }
+                    fprintf(stderr, "[-] USB TX failed: 0x%08x clear=0x%08x; restarting session\n", kr, clear_kr);
+                } else {
+                    fprintf(stderr, "[-] USB TX failed: 0x%08x; restarting session\n", kr);
+                }
                 g_session_active = false;
             }
         }
@@ -575,6 +683,7 @@ static int program_link(uint16_t physr) {
         {7, 0x4f, 0, 0x12, 0xff}, {7, 0x20, 3, 0x16, 0xff},
         {7, 0xae, 7, 0x18, 0xff}, {7, 0xcc, 0x4c, 0x18, 8}
     };
+    if (ax_flush_rx_tx_fifo() != 0) return -1;
     uint8_t usb_status;
     if (ax_read_cmd(AX_ACCESS_MAC, PHYSICAL_LINK_STATUS, 1, 1, &usb_status) != 0) return -1;
     unsigned queue = 3;
@@ -583,7 +692,36 @@ static int program_link(uint16_t physr) {
         else if (usb_status & AX_USB_HS) queue = 1;
     } else if ((physr & GMII_PHY_PHYSR_SMASK) == GMII_PHY_PHYSR_100 && (usb_status & (AX_USB_SS | AX_USB_HS))) queue = 2;
     if (ax_write_cmd(AX_ACCESS_MAC, AX_RX_BULKIN_QCTRL, 5, 5, queues[queue]) != 0) return -1;
+    g_rx_urb_size = 1024U * ((uint32_t)queues[queue][3] + 2U);
     return ax_write_word(AX_ACCESS_MAC, AX_MEDIUM_STATUS_MODE, 2, medium_for_link(physr));
+}
+
+static int ax_disable_eee(void) {
+    // Match Linux ax88179_178a.c: disable Energy Efficient Ethernet to prevent link/USB stalls.
+    if (ax_write_word(AX_ACCESS_PHY, AX88179_PHY_ID, GMII_PHY_PAGE_SELECT, GMII_PHY_PGSEL_PAGE3) != 0 ||
+        ax_write_word(AX_ACCESS_PHY, AX88179_PHY_ID, MII_PHYADDR, 0x3246) != 0 ||
+        ax_write_word(AX_ACCESS_PHY, AX88179_PHY_ID, GMII_PHY_PAGE_SELECT, GMII_PHY_PGSEL_PAGE0) != 0) return -1;
+    if (ax_write_word(AX_ACCESS_PHY, AX88179_PHY_ID, MII_MMD_CTRL, 0x0007) != 0 ||
+        ax_write_word(AX_ACCESS_PHY, AX88179_PHY_ID, MII_MMD_DATA, 0x003c) != 0 ||
+        ax_write_word(AX_ACCESS_PHY, AX88179_PHY_ID, MII_MMD_CTRL, 0x4007) != 0 ||
+        ax_write_word(AX_ACCESS_PHY, AX88179_PHY_ID, MII_MMD_DATA, 0x0000) != 0) return -1;
+    return 0;
+}
+
+static void ax_disable_usb_u1_u2(void) {
+    // Standard USB 3.0 CLEAR_FEATURE(U1_ENABLE=48, U2_ENABLE=49); ignore if unsupported.
+    const uint16_t features[] = { 48, 49 };
+    for (size_t i = 0; i < 2; i++) {
+        IOUSBDevRequestTO req = {0};
+        req.bmRequestType = 0x00;
+        req.bRequest = 0x01;
+        req.wValue = features[i];
+        req.noDataTimeout = 200;
+        req.completionTimeout = 500;
+        pthread_mutex_lock(&g_ctrl_mutex);
+        (void)(*g_dev)->DeviceRequestTO(g_dev, &req);
+        pthread_mutex_unlock(&g_ctrl_mutex);
+    }
 }
 
 static int initialize_device(uint8_t mac[6]) {
@@ -593,6 +731,7 @@ static int initialize_device(uint8_t mac[6]) {
         (*g_dev)->GetConfiguration(g_dev, &configuration) != KERN_SUCCESS) return -1;
     if (configuration != descriptor->bConfigurationValue &&
         (*g_dev)->SetConfiguration(g_dev, descriptor->bConfigurationValue) != KERN_SUCCESS) return -1;
+    ax_disable_usb_u1_u2();
     if (ax_write_word(AX_ACCESS_MAC, AX_RX_CTL, 2, 0) != 0 ||
         ax_write_word(AX_ACCESS_MAC, AX_PHYPWR_RSTCTL, 2, 0) != 0 ||
         ax_write_word(AX_ACCESS_MAC, AX_PHYPWR_RSTCTL, 2, AX_PHYPWR_RSTCTL_IPRL) != 0) return -1;
@@ -611,8 +750,8 @@ static int initialize_device(uint8_t mac[6]) {
         ax_write_cmd(AX_ACCESS_MAC, AX_RXCOE_CTL, 1, 1, &checksum) != 0 ||
         ax_write_cmd(AX_ACCESS_MAC, AX_TXCOE_CTL, 1, 1, &checksum) != 0 ||
         ax_write_word(AX_ACCESS_MAC, AX_MEDIUM_STATUS_MODE, 2, 0) != 0 ||
-        ax_write_word(AX_ACCESS_MAC, AX_RX_CTL, 2, AX_RX_CTL_DROPCRCERR | AX_RX_CTL_IPE | AX_RX_CTL_START |
-                       AX_RX_CTL_AP | AX_RX_CTL_AMALL | AX_RX_CTL_AB) != 0 ||
+        ax_write_word(AX_ACCESS_MAC, AX_RX_CTL, 2, AX_RX_CTL_DEFAULT) != 0 ||
+        ax_disable_eee() != 0 ||
         ax_write_word(AX_ACCESS_PHY, AX88179_PHY_ID, MII_ADVERTISE, 0x05e1) != 0 ||
         ax_write_word(AX_ACCESS_PHY, AX88179_PHY_ID, MII_CTRL1000, 0x0200) != 0) return -1;
     uint16_t bmcr;

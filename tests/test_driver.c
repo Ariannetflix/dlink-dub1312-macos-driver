@@ -81,11 +81,14 @@ static void test_rx(void) {
     assert(read(sockets[1], frame, sizeof(frame)) < 0 && errno == EAGAIN);
     assert(g_rx_packets == 2 && g_rx_errors == 2);
     put_le32(data + 48, 60 << 16); // Packet overlaps its metadata table.
-    assert(forward_rx_packets(data, sizeof(data)) == -1);
+    errno = 0;
+    assert(forward_rx_packets(data, sizeof(data)) == -1 && errno == EPROTO);
     assert(forward_rx_packets(data, 0) == 0 && g_rx_packets == 2 && g_rx_errors == 2); // USB ZLP.
-    assert(forward_rx_packets(data, 3) == -1);
+    errno = 0;
+    assert(forward_rx_packets(data, 3) == -1 && errno == EPROTO);
     put_le32(data + 64, (64 << 16) | 4); // Metadata exceeds input.
-    assert(forward_rx_packets(data, sizeof(data)) == -1);
+    errno = 0;
+    assert(forward_rx_packets(data, sizeof(data)) == -1 && errno == EPROTO);
     put_le32(data + 48, 18 << 16);
     put_le32(data + 64, (48 << 16) | 4);
     int saved_stderr = dup(STDERR_FILENO);
@@ -94,7 +97,8 @@ static void test_rx(void) {
     assert(dup2(null, STDERR_FILENO) >= 0);
     close(sockets[0]);
     g_bpf_fd = -1;
-    assert(forward_rx_packets(data, sizeof(data)) == -1);
+    errno = 0;
+    assert(forward_rx_packets(data, sizeof(data)) == -1 && errno != EPROTO);
     assert(g_rx_packets == 2); // Failed injection must not count as delivered.
     assert(dup2(saved_stderr, STDERR_FILENO) >= 0);
     close(saved_stderr);
@@ -128,12 +132,34 @@ static void test_bpf(void) {
     assert(next_bpf_frame(data, sizeof(data), &frame, &length, &consumed) == -1);
 }
 
+static void test_rx_error_classification(void) {
+    assert(is_recoverable_rx_error(kIOReturnNotResponding));
+    assert(is_recoverable_rx_error(kIOUSBPipeStalled));
+    assert(is_recoverable_rx_error(kIOReturnOverrun));
+    assert(is_recoverable_rx_error(kIOReturnUnderrun));
+    assert(is_recoverable_rx_error(kIOUSBTransactionReturned));
+    assert(!is_recoverable_rx_error(kIOReturnSuccess));
+    assert(!is_recoverable_rx_error(kIOReturnNoDevice));
+    assert(!is_recoverable_rx_error(kIOReturnNotOpen));
+    assert(!is_recoverable_rx_error(kIOReturnNotAttached));
+    assert(!is_recoverable_rx_error(kIOReturnAborted));
+    assert(is_recoverable_tx_error(kIOUSBTransactionTimeout));
+    assert(is_recoverable_tx_error(kIOReturnTimeout));
+    assert(is_recoverable_tx_error(kIOReturnNotResponding));
+    assert(is_recoverable_tx_error(kIOUSBPipeStalled));
+    assert(is_recoverable_tx_error(kIOUSBTransactionReturned));
+    assert(!is_recoverable_tx_error(kIOReturnSuccess));
+    assert(!is_recoverable_tx_error(kIOReturnNoDevice));
+    assert(!is_recoverable_tx_error(kIOReturnAborted));
+}
+
 int main(void) {
     test_usb_matches();
     test_link();
     test_tx();
     test_rx();
+    test_rx_error_classification();
     test_bpf();
-    puts("Link modes, USB framing, RX delivery accounting, and BPF bounds passed.");
+    puts("Link modes, USB framing, RX delivery accounting, error classification, and BPF bounds passed.");
     return 0;
 }
