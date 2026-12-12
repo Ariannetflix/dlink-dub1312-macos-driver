@@ -16,8 +16,8 @@ Universal builds target macOS 14+ on Apple Silicon and Intel. The D-Link A1 was 
 3. Build from this fork with the Xcode Command Line Tools. The D-Link match is in this fork's source.
 
    ```sh
-   git clone https://github.com/Ariannetflix/Edimax_EU-4308_macos.git
-   cd Edimax_EU-4308_macos
+   git clone https://github.com/Ariannetflix/dlink-dub1312-macos-driver.git
+   cd dlink-dub1312-macos-driver
    make
    ```
 
@@ -72,8 +72,8 @@ See [release notes](https://github.com/osxdoc/Edimax_EU-4308_macos/releases/tag/
 Requires macOS and Xcode Command Line Tools. If needed, run `xcode-select --install` and complete the installation first.
 
 ```sh
-git clone https://github.com/osxdoc/Edimax_EU-4308_macos.git
-cd Edimax_EU-4308_macos
+git clone https://github.com/Ariannetflix/dlink-dub1312-macos-driver.git
+cd dlink-dub1312-macos-driver
 make                 # Creates ./edimax_driver for arm64 and x86_64
 ```
 
