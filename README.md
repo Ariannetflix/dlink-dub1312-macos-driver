@@ -1,8 +1,44 @@
 # Edimax EU-4308 macOS Driver
 
-Experimental userspace Ethernet driver for **Edimax EU-4308 v1.0 / ASIX AX88179** (`0b95:1790`). Universal builds target macOS 14+ on Apple Silicon and Intel. Hardware-tested on macOS 27.3 / Apple Silicon.
+Experimental macOS userspace Ethernet driver for two ASIX AX88179 adapters:
 
-## Install
+| USB adapter | USB vendor and product ID |
+| --- | --- |
+| Edimax EU-4308 v1.0 and devices with the original ASIX ID | `0b95:1790` |
+| D-Link DUB-1312 A1 | `2001:4a00` |
+
+Universal builds target macOS 14+ on Apple Silicon and Intel. The D-Link A1 was tested on macOS 27.0.1 on an Apple M3 Pro. It negotiated a 1 Gbps full-duplex link, obtained an IPv4 address over DHCP, and passed gateway and interface-bound HTTPS checks both in the foreground and after service installation. Two USB receive errors briefly interrupted the link shortly after the service started. The driver recovered. Boot startup and sleep/wake have yet to be verified for this adapter.
+
+## D-Link DUB-1312 A1 setup
+
+1. In System Information, check that the adapter's USB vendor and product IDs are `0x2001` and `0x4a00`.
+2. If the official D-Link driver is active, open the D-Link USB Ethernet app, click **Deactivate**, and restart the Mac. The old extension can hold exclusive access to the adapter even when it fails to create an Ethernet interface. After restart, `systemextensionsctl list` should show no `com.dlink.dub.driverkit` entry.
+3. Build from this fork with the Xcode Command Line Tools. The D-Link match is in this fork's source.
+
+   ```sh
+   git clone https://github.com/Ariannetflix/Edimax_EU-4308_macos.git
+   cd Edimax_EU-4308_macos
+   make
+   ```
+
+4. Run the driver in the foreground first. It creates a virtual network interface for the adapter. Both commands require administrator access.
+
+   ```sh
+   sudo ./edimax_driver --configure-network
+   sudo ./edimax_driver
+   ```
+
+5. In **System Settings → Network → AX88179**, check that Ethernet acquires an address. From another Terminal window, confirm HTTPS traffic through Ethernet.
+
+   ```sh
+   curl --noproxy '*' --interface 'if!feth0' --max-time 10 -I https://example.com/
+   ```
+
+6. Press **Control-C** in the driver window. If the test passed and you want the driver to start at boot, run `make install`. To stop and remove the installed service, run `make uninstall`. If you only ran the foreground test, you can disable its network entry with `sudo ./edimax_driver --disable-network`.
+
+## Edimax EU-4308 upstream binary
+
+The upstream binary supports the original ASIX USB ID. Build from this fork for D-Link support.
 
 1. Download **Edimax-EU-4308-macOS-0.1.2.zip** from [Releases](https://github.com/osxdoc/Edimax_EU-4308_macos/releases/tag/v0.1.2).
 2. Extract the complete ZIP. Choose the binary package, not GitHub's **Source code** download.
