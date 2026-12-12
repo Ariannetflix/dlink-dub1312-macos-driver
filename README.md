@@ -1,6 +1,6 @@
-# Edimax EU-4308 macOS Driver
+# D-Link DUB-1312 A1 macOS Ethernet Driver
 
-Experimental macOS userspace Ethernet driver for two ASIX AX88179 adapters:
+This open-source driver works with the **D-Link DUB-1312 A1** (DUB1312, USB ID `2001:4a00`) on Apple Silicon. It also supports the Edimax EU-4308 v1.0 and devices with the original ASIX AX88179 USB ID.
 
 | USB adapter | USB vendor and product ID |
 | --- | --- |
